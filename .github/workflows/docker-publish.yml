@@ -1,0 +1,138 @@
+name: Build, Test, and Publish Docker Image
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - "v*.*.*"
+  pull_request:
+    branches:
+      - main
+
+permissions:
+  contents: read
+  packages: write
+
+env:
+  REGISTRY: ghcr.io
+  IMAGE_NAME: prakishivu05-bot/assignment2-wt
+
+jobs:
+  build-test-publish:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build Docker image for testing
+        uses: docker/build-push-action@v5
+        with:
+          context: .
+          load: true
+          tags: assignment2-wt:test
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Start disposable test container
+        run: |
+          docker run -d --name assignment2-test -p 8080:80 assignment2-wt:test
+          for i in $(seq 1 30); do
+            if curl -fsS http://localhost:8080/index.php >/dev/null 2>&1; then
+              echo "Apache/PHP is ready."
+              exit 0
+            fi
+            sleep 1
+          done
+          echo "Timed out waiting for Apache/PHP."
+          docker logs assignment2-test
+          exit 1
+
+      - name: Verify pages, assets, and PHP execution
+        run: |
+          for path in /index.php /style.css /main.js /assets/jquery-3.7.1.min.js; do
+            status=$(curl -s -o /dev/null -w "%{http_code}" "http://localhost:8080${path}")
+            echo "GET ${path} -> HTTP ${status}"
+            test "${status}" = "200"
+          done
+
+          html=$(curl -fsS http://localhost:8080/index.php)
+          if echo "${html}" | grep -q '<?php'; then
+            echo "Error: raw PHP tag found in response."
+            exit 1
+          fi
+          echo "${html}" | grep -q "Semester 8"
+          echo "PHP execution verified."
+
+      - name: Test valid and invalid form submissions
+        run: |
+          valid_resp=$(curl -fsS -X POST http://localhost:8080/index.php \
+            -H "Content-Type: application/x-www-form-urlencoded" \
+            --data-urlencode "name=CI Test User" \
+            --data-urlencode "email=ci-test@example.edu" \
+            --data-urlencode "phone=+1 555 010 9999" \
+            --data-urlencode "college=Example Institute" \
+            --data-urlencode "department=Computer Science (CSE)" \
+            --data-urlencode "year=3rd Year" \
+            --data-urlencode "usn=testusn01" \
+            --data-urlencode "semester=5" \
+            --data-urlencode "interests[]=Web Development" \
+            --data-urlencode "experience=Intermediate" \
+            --data-urlencode "skills=HTML, CSS, PHP, Docker" \
+            --data-urlencode "github=https://github.com/example" \
+            --data-urlencode "availability=Weekends" \
+            --data-urlencode "reason=Automated CI verification of PHP form processing.")
+
+          echo "${valid_resp}" | grep -q 'id="profile-card"'
+          echo "${valid_resp}" | grep -q "Your Tech Club application has been processed and recorded"
+          echo "${valid_resp}" | grep -q "TESTUSN01"
+          echo "Valid submission test passed."
+
+          invalid_resp=$(curl -fsS -X POST http://localhost:8080/index.php \
+            -H "Content-Type: application/x-www-form-urlencoded" \
+            --data-urlencode "name=CI Test User" \
+            --data-urlencode "email=invalid-email" \
+            --data-urlencode "reason=short")
+
+          echo "${invalid_resp}" | grep -q "Please review and fix the highlighted fields"
+          echo "${invalid_resp}" | grep -q "Enter a valid email address"
+          echo "Invalid submission test passed."
+
+      - name: Stop and remove test container
+        if: always()
+        run: docker rm -f assignment2-test || true
+
+      - name: Log in to GitHub Container Registry
+        if: github.event_name != 'pull_request'
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract Docker metadata
+        id: meta
+        if: github.event_name != 'pull_request'
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+          tags: |
+            type=raw,value=latest,enable={{is_default_branch}}
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=sha,prefix=sha-
+
+      - name: Build and push Docker image to GHCR
+        if: github.event_name != 'pull_request'
+        uses: docker/build-push-action@v5
+        with:
+          context: .
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
